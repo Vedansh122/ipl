@@ -47,6 +47,24 @@ function saveIdentity(identity) {
   localStorage.setItem('auctionIdentity', JSON.stringify(identity))
 }
 
+function getRoomFromPath() {
+  const match = window.location.pathname.match(/^\/room\/([A-Z0-9]+)$/i)
+  if (!match) return null
+  const roomId = match[1].toUpperCase()
+  const saved = JSON.parse(localStorage.getItem(`auctionRoom:${roomId}`) || '{}')
+  return { roomId, mode: saved.mode || 'participant', hostKey: saved.hostKey }
+}
+
+function saveActiveRoom(room) {
+  if (!room?.roomId) return
+  const current = JSON.parse(localStorage.getItem(`auctionRoom:${room.roomId}`) || '{}')
+  localStorage.setItem(`auctionRoom:${room.roomId}`, JSON.stringify({ ...current, ...room }))
+}
+
+function roomPath(roomId) {
+  return `/room/${roomId}`
+}
+
 function api(path, options = {}) {
   return fetch(`${API_URL}/api${path}`, {
     ...options,
@@ -793,7 +811,25 @@ function ParticipantList({ participants, userIsHost, identity, onKick }) {
 
 export default function App() {
   const [identity, setIdentity] = useState(loadIdentity)
-  const [activeRoom, setActiveRoom] = useState(null)
+  const [activeRoom, setActiveRoomState] = useState(getRoomFromPath)
+
+  const setActiveRoom = (room) => {
+    if (room?.roomId) {
+      const nextRoom = { ...room, roomId: room.roomId.toUpperCase() }
+      saveActiveRoom(nextRoom)
+      window.history.pushState({}, '', roomPath(nextRoom.roomId))
+      setActiveRoomState(nextRoom)
+      return
+    }
+    window.history.pushState({}, '', '/')
+    setActiveRoomState(null)
+  }
+
+  useEffect(() => {
+    const handlePopState = () => setActiveRoomState(getRoomFromPath())
+    window.addEventListener('popstate', handlePopState)
+    return () => window.removeEventListener('popstate', handlePopState)
+  }, [])
 
   if (activeRoom) return <AuctionRoom activeRoom={activeRoom} identity={identity} setActiveRoom={setActiveRoom} />
   return <Home identity={identity} setIdentity={setIdentity} setActiveRoom={setActiveRoom} />
