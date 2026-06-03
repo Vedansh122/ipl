@@ -45,7 +45,7 @@ const serializeTeam = (team, retainedCount = 0) => ({
   remainingSlots: Math.max((team.totalSlots || 18) - (team.squad?.length || 0), 0),
 })
 
-const buildSnapshot = async (roomId) => {
+export const buildSnapshot = async (roomId) => {
   const room = await Room.findOne({ roomId }).populate('playerOrder').lean()
   if (!room) return null
   if (isRoomExpired(room)) {
@@ -364,11 +364,11 @@ const handleRtmTimeout = async (io, roomId) => {
     return
   }
   if (rtm.stage === 'setNewPrice') {
-    await completeRtmSale(io, roomId, rtm.winningTeamId, rtm.currentPrice)
+    await completeRtmSale(io, roomId, rtm.previousTeamId, rtm.currentPrice, true)
     return
   }
   if (rtm.stage === 'matchNewPrice') {
-    await completeRtmSale(io, roomId, rtm.winningTeamId, rtm.finalPrice || rtm.currentPrice)
+    await completeRtmSale(io, roomId, rtm.previousTeamId, rtm.finalPrice || rtm.currentPrice, true)
   }
 }
 
@@ -600,6 +600,15 @@ export function registerAuctionSocket(io) {
       io.to(roomId).emit('rtmMatchRequested', state.rtm)
       startRtmTimer(io, roomId)
       await emitSnapshot(io, roomId)
+    })
+
+    socket.on('rtmNoRaise', async ({ roomId }) => {
+      const state = getState(roomId)
+      if (state.rtm?.stage !== 'setNewPrice') return socket.emit('socketError', { message: 'No RTM price is waiting' })
+      const winningTeam = await Team.findOne({ _id: state.rtm.winningTeamId, roomId })
+      if (!winningTeam || winningTeam.ownerId !== socket.data.clientId) return socket.emit('socketError', { message: 'Only the auction-winning team can answer the RTM price' })
+      clearRtmTimer(state)
+      await completeRtmSale(io, roomId, state.rtm.previousTeamId, state.rtm.currentPrice, true)
     })
 
     socket.on('rtmMatch', async ({ roomId, accept }) => {

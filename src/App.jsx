@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { io } from 'socket.io-client'
 import {
   BadgeIndianRupee,
+  Copy,
   Crown,
   DoorOpen,
   Gavel,
@@ -180,8 +181,7 @@ function Home({ identity, setIdentity, setActiveRoom }) {
             <div className="mb-5 inline-flex items-center gap-2 rounded-full bg-black/30 px-3 py-1 text-sm text-amber-100"><Sparkles size={16} /> No login. Live bidding.</div>
             <h2 className="max-w-2xl text-3xl font-black leading-tight text-white sm:text-4xl md:text-6xl">Run a fast, host-controlled cricket auction night.</h2>
             <p className="mt-4 max-w-2xl text-base text-slate-50/85 md:text-lg">Create a room, share the code, auction players, then delete the entire room from MongoDB when the auction ends.</p>
-            <div className="mt-7 grid gap-3 sm:grid-cols-2">
-              <button disabled={creating} onClick={createRoom} className="rounded-md bg-amber-300 px-5 py-3 font-bold text-slate-950 disabled:cursor-wait disabled:opacity-60">{creating ? 'Creating...' : 'Create Room'}</button>
+            <div className="mt-7">
               <div className="flex rounded-md border border-white/15 bg-black/25 p-1">
                 <input value={joinCode} onChange={(e) => setJoinCode(e.target.value.toUpperCase())} placeholder="Room code" className="min-w-0 flex-1 bg-transparent px-3 outline-none" />
                 <button onClick={() => joinRoom(joinCode)} className="rounded bg-white px-4 font-bold text-slate-950">Join</button>
@@ -224,6 +224,7 @@ function Home({ identity, setIdentity, setActiveRoom }) {
               </span>
               <input type="checkbox" checked={roomForm.isPublic} onChange={(e) => setRoomForm({ ...roomForm, isPublic: e.target.checked })} />
             </label>
+            <button disabled={creating} onClick={createRoom} className="rounded-md bg-amber-300 px-5 py-3 font-bold text-slate-950 disabled:cursor-wait disabled:opacity-60">{creating ? 'Creating...' : 'Create Room'}</button>
           </div>
         </div>
       </section>
@@ -277,7 +278,8 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
       .then((data) => {
         setSnapshot(data)
         setHostTimerSeconds(data.room?.settings?.timerSeconds || 15)
-        setSelectedTeam(data.teams.find((team) => team.ownerId === identity.id)?._id || '')
+        const owned = data.teams.find((team) => team.ownerId === identity.id)
+        setSelectedTeam(owned?.id || owned?._id || '')
       })
       .catch((err) => {
         setToast(err.message)
@@ -294,7 +296,8 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
         .then((data) => {
           setSnapshot(data)
           setHostTimerSeconds(data.room?.settings?.timerSeconds || 15)
-          setSelectedTeam(data.teams.find((item) => item.ownerId === identity.id)?._id || '')
+          const owned = data.teams.find((item) => item.ownerId === identity.id)
+          setSelectedTeam(owned?.id || owned?._id || '')
         })
         .catch((err) => setToast(err.message))
     }
@@ -373,6 +376,8 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
   const team = teams.find((item) => item.id === selectedTeamValue || item._id === selectedTeamValue)
   const openTeam = teams.find((item) => item.id === openTeamId || item._id === openTeamId)
   const leadingTeam = teams.find((item) => item.id === auction.leadingTeamId || item._id === auction.leadingTeamId)
+  const currentPreviousTeam = currentPlayer?.previousTeam ? teams.find((item) => item.teamName === currentPlayer.previousTeam) : null
+  const currentPlayerRtmAvailable = Boolean(currentPreviousTeam?.ownerId && (currentPreviousTeam.rtmLeft ?? 0) > 0 && currentPreviousTeam.purse > (auction.currentBid || currentPlayer?.basePrice || 0))
   const canBid = Boolean(team && team.ownerId === identity.id)
   const userIsLeading = Boolean(team && auction.leadingTeamId && (team.id === auction.leadingTeamId || team._id === auction.leadingTeamId))
   const userIsRtmPreviousTeam = Boolean(team && rtm?.previousTeamId && (team.id === rtm.previousTeamId || team._id === rtm.previousTeamId))
@@ -406,6 +411,15 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
     emit('rtmNewPrice', { amount: Math.round(Number(rtmPrice) * 100) })
     setRtmPrice('')
   }
+  const copyShareLink = async () => {
+    const link = `${window.location.origin}${roomPath(activeRoom.roomId)}`
+    try {
+      await navigator.clipboard.writeText(link)
+      setToast('Room share link copied.')
+    } catch {
+      setToast(link)
+    }
+  }
 
   if (!snapshot || !room) return <div className="glow-bg grid min-h-screen place-items-center text-white">{toast || 'Loading auction room...'}</div>
 
@@ -419,7 +433,10 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
             <h1 className="text-xl font-black sm:text-2xl">{room.roomName}</h1>
             <p className="text-sm text-slate-100/65">Host: {room.hostName}</p>
           </div>
-          <button onClick={() => setActiveRoom(null)} className="rounded-md border border-white/10 px-3 py-2">Leave Lobby</button>
+          <div className="grid gap-2 sm:flex sm:flex-wrap">
+            <button onClick={copyShareLink} className="inline-flex items-center justify-center gap-2 rounded-md border border-white/10 px-3 py-2"><Copy size={16} /> Share Link</button>
+            <button onClick={() => setActiveRoom(null)} className="rounded-md border border-white/10 px-3 py-2">Leave Lobby</button>
+          </div>
         </header>
 
         {toast && <button onClick={() => setToast('')} className="fixed right-4 top-4 z-20 max-w-sm rounded-lg bg-amber-300 px-4 py-3 text-left font-bold text-slate-950 shadow-xl">{toast}</button>}
@@ -516,14 +533,12 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
                 <h2 className="text-xl font-black sm:text-2xl">Select Retention Players</h2>
                 <p className="mt-1 text-sm text-slate-100/65">Select up to 5 players. Prices are assigned automatically: 18, 14, 11, 18, 14 Cr.</p>
               </div>
-              <select value={selectedTeam || ownedTeam?.id || ownedTeam?._id || ''} onChange={(e) => chooseTeam(e.target.value)} className="rounded-md border border-white/10 bg-slate-950 px-3 py-2">
-                <option value="">Spectator</option>
-                {teams.map((item) => {
-                  const isMine = item.ownerId === identity.id
-                  const isTaken = item.ownerId && !isMine
-                  return <option key={item.id || item._id} value={item.id || item._id} disabled={isTaken}>{item.teamName}{isMine ? ' - Mine' : isTaken ? ' - Taken' : ' - Open'}</option>
-                })}
-              </select>
+              <div className="grid gap-2 sm:flex sm:items-center">
+                <button onClick={copyShareLink} className="inline-flex items-center justify-center gap-2 rounded-md border border-white/10 px-3 py-2 text-sm"><Copy size={16} /> Share Link</button>
+                <select value={ownedTeam?.id || ownedTeam?._id || ''} disabled className="rounded-md border border-white/10 bg-slate-950 px-3 py-2 opacity-80">
+                  <option value={ownedTeam?.id || ownedTeam?._id || ''}>{ownedTeam?.teamName || 'Spectator'}</option>
+                </select>
+              </div>
             </div>
 
             <div className="mt-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
@@ -584,6 +599,7 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
               return <option key={item.id || item._id} value={item.id || item._id} disabled={isTaken}>{item.teamName}{isMine ? ' - Mine' : isTaken ? ' - Taken' : ' - Open'}</option>
             })}
           </select>
+          <button onClick={copyShareLink} className="inline-flex items-center justify-center gap-2 rounded-md border border-white/10 px-3 py-2"><Copy size={16} /> Share Link</button>
           <button onClick={() => setActiveRoom(null)} className="rounded-md border border-white/10 px-3 py-2">Lobby</button>
         </div>
       </header>
@@ -592,12 +608,20 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
 
       <section className="grid gap-3 sm:gap-4 xl:grid-cols-[0.9fr_1.1fr_0.85fr]">
         <div className="glass overflow-hidden rounded-lg">
-          <div className="relative grid h-64 place-items-center bg-[radial-gradient(circle_at_center,rgba(245,158,11,0.24)_0,rgba(15,23,42,0.94)_48%,#020617_100%)] sm:h-80">
+          <div className="relative grid min-h-72 place-items-center bg-[radial-gradient(circle_at_center,rgba(245,158,11,0.24)_0,rgba(15,23,42,0.94)_48%,#020617_100%)] sm:min-h-80">
             {currentPlayer ? (
-              <div className="px-5 text-center">
+              <div className="px-5 pb-28 pt-8 text-center sm:pb-32">
                 <p className="text-sm uppercase tracking-[0.24em] text-amber-200">Now Auctioning</p>
                 <h2 className="mt-3 text-3xl font-black text-white sm:text-5xl">{currentPlayer.name}</h2>
                 <p className="mt-3 text-lg text-slate-100/80">{currentPlayer.role} - {currentPlayer.country}</p>
+                <div className="mx-auto mt-5 grid max-w-xl grid-cols-2 gap-2 text-left text-xs sm:grid-cols-3">
+                  <div className="rounded-md bg-black/25 p-2"><span className="block text-slate-100/50">Team</span><b>{currentPlayer.iplTeam || currentPlayer.previousTeam || '-'}</b></div>
+                  <div className="rounded-md bg-black/25 p-2"><span className="block text-slate-100/50">Overseas</span><b>{currentPlayer.isForeign ? 'Yes' : 'No'}</b></div>
+                  <div className="rounded-md bg-black/25 p-2"><span className="block text-slate-100/50">Base price</span><b>{money(currentPlayer.basePrice)}</b></div>
+                  <div className="rounded-md bg-black/25 p-2"><span className="block text-slate-100/50">Current bid</span><b>{money(auction.currentBid)}</b></div>
+                  <div className="rounded-md bg-black/25 p-2"><span className="block text-slate-100/50">Previous team</span><b>{currentPlayer.previousTeam || '-'}</b></div>
+                  <div className="rounded-md bg-black/25 p-2"><span className="block text-slate-100/50">RTM</span><b>{currentPlayerRtmAvailable ? 'Available' : 'Not available'}</b></div>
+                </div>
               </div>
             ) : <div className="grid h-full place-items-center text-slate-100/60">Next player loading automatically...</div>}
             <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black to-transparent p-5">
@@ -615,14 +639,14 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
 
         <div className="grid gap-4">
           <div className="glass rounded-lg p-4 sm:p-5">
-            <div className="flex items-center justify-between gap-3">
+            <div className="grid grid-cols-[1fr_auto] items-center gap-3">
               <div>
                 <p className="text-sm text-slate-100/65">Current Bid</p>
-                <h2 className="text-3xl font-black text-amber-200 sm:text-5xl">{money(auction.currentBid)}</h2>
+                <h2 className="text-2xl font-black text-amber-200 sm:text-5xl">{money(auction.currentBid)}</h2>
               </div>
-              <div className="grid size-20 place-items-center rounded-full border-4 border-amber-300/70 text-xl font-black sm:size-24 sm:border-8 sm:text-2xl">{auction.timeLeft || 0}</div>
+              <div className="grid size-16 place-items-center rounded-full border-4 border-amber-300/70 text-lg font-black sm:size-24 sm:border-8 sm:text-2xl">{auction.timeLeft || 0}</div>
             </div>
-            <div className="mt-5">
+            <div className="mt-4">
               <button disabled={!canBid || userIsLeading || rtm || !currentPlayer || !bidAmount || team.purse < bidAmount} onClick={() => emit('newBid', { teamId: selectedTeamValue, amount: bidAmount })} className="w-full rounded-md bg-amber-300 px-4 py-4 font-black text-slate-950 disabled:cursor-not-allowed disabled:opacity-40">
                 Bid {money(bidAmount)}
               </button>
@@ -649,9 +673,10 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
               )}
 
               {rtm.stage === 'setNewPrice' && (
-                <div className="mt-4 flex gap-2">
-                  <input type="number" min={Number(rtm.currentPrice || 0) / 100} step="0.1" value={rtmPrice} onChange={(e) => setRtmPrice(e.target.value)} placeholder={`${Number(rtm.currentPrice || 0) / 100} Cr`} disabled={!userIsRtmWinningTeam} className="min-w-0 flex-1 rounded-md border border-white/10 bg-white/10 px-3 py-3 outline-none disabled:opacity-45" />
-                  <button disabled={!userIsRtmWinningTeam || !rtmPrice} onClick={sendRtmPrice} className="rounded-md bg-amber-300 px-4 py-3 font-black text-slate-950 disabled:cursor-not-allowed disabled:opacity-45">Send</button>
+                <div className="mt-4 grid gap-2 sm:grid-cols-[1fr_auto_auto]">
+                  <input type="number" min={Number(rtm.currentPrice || 0) / 100} step="0.1" value={rtmPrice} onChange={(e) => setRtmPrice(e.target.value)} placeholder={`${Number(rtm.currentPrice || 0) / 100} Cr`} disabled={!userIsRtmWinningTeam} className="min-w-0 rounded-md border border-white/10 bg-white/10 px-3 py-3 outline-none disabled:opacity-45" />
+                  <button disabled={!userIsRtmWinningTeam || !rtmPrice} onClick={sendRtmPrice} className="rounded-md bg-amber-300 px-4 py-3 font-black text-slate-950 disabled:cursor-not-allowed disabled:opacity-45">Raise</button>
+                  <button disabled={!userIsRtmWinningTeam} onClick={() => emit('rtmNoRaise')} className="rounded-md bg-white/10 px-4 py-3 font-black disabled:cursor-not-allowed disabled:opacity-45">No Raise</button>
                 </div>
               )}
 

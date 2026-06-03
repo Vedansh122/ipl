@@ -1,12 +1,12 @@
 import { customAlphabet } from 'nanoid'
 import { Router } from 'express'
 import { IPL_TEAMS } from '../data/teams.js'
-import { Message } from '../models/Message.js'
 import { Player } from '../models/Player.js'
 import { Purchase } from '../models/Purchase.js'
 import { Room } from '../models/Room.js'
 import { Team } from '../models/Team.js'
 import { cleanupExpiredRooms, deleteRoomRecords, getActiveRoomCutoff, getRoomExpiresAt, isRoomExpired } from '../utils/roomCleanup.js'
+import { buildSnapshot } from '../socket/auctionEngine.js'
 
 const router = Router()
 const roomCode = customAlphabet('ABCDEFGHJKLMNPQRSTUVWXYZ23456789', 6)
@@ -84,10 +84,9 @@ router.get('/:roomId', async (req, res) => {
     await deleteRoomRecords(room.roomId)
     return res.status(404).json({ message: 'Room expired after 5 hours and was deleted' })
   }
-  const teams = await Team.find({ roomId: room.roomId }).sort({ createdAt: 1 })
-  const purchases = await Purchase.find({ roomId: room.roomId }).populate('playerId').populate('teamId').sort({ createdAt: -1 })
-  const messages = await Message.find({ roomId: room.roomId }).sort({ createdAt: -1 }).limit(40)
-  res.json({ room: serializeRoom(room), teams, purchases, messages: messages.reverse() })
+  const snapshot = await buildSnapshot(room.roomId)
+  if (!snapshot) return res.status(404).json({ message: 'Room not found' })
+  res.json(snapshot)
 })
 
 router.post('/:roomId/join', async (req, res) => {
