@@ -14,6 +14,7 @@ const RETENTION_COSTS = [1800, 1400, 1100, 1800, 1400]
 const MIN_PLAYERS = 18
 const MAX_PLAYERS = 25
 const MAX_OVERSEAS = 8
+const POST_AUCTION_SUMMARY_MS = 120000
 
 const getBidIncrement = (amount = 0) => {
   if (amount < 200) return 10
@@ -87,7 +88,7 @@ export const buildSnapshot = async (roomId) => {
   const state = getState(roomId)
   const currentPlayer = state.currentPlayerId
     ? await Player.findById(state.currentPlayerId).lean()
-    : room.playerOrder.find((player) => {
+    : room.status === 'Completed' ? null : room.playerOrder.find((player) => {
         const id = player._id.toString()
         return !room.soldPlayerIds.map(String).includes(id) && !room.unsoldPlayerIds.map(String).includes(id)
       })
@@ -149,6 +150,36 @@ const deleteRoomData = async (roomId) => {
   if (state) clearRetentionTimer(state)
   if (state) clearRtmTimer(state)
   auctions.delete(roomId)
+}
+
+const finishAuctionWithSummary = async (io, roomId, message) => {
+  const state = getState(roomId)
+  clearTimer(state)
+  clearRetentionTimer(state)
+  clearRtmTimer(state)
+  clearCurrentAuction(state)
+
+  const room = await Room.findOne({ roomId })
+  if (!room) return
+  room.status = 'Completed'
+  await room.save()
+
+  await sendSystemMessage(io, roomId, message)
+  const snapshot = await buildSnapshot(roomId)
+  if (snapshot) {
+    io.to(roomId).emit('roomSnapshot', snapshot)
+    io.to(roomId).emit('auctionEnded', {
+      deleted: false,
+      showSummarySeconds: POST_AUCTION_SUMMARY_MS / 1000,
+      message,
+      room: snapshot.room,
+      teams: snapshot.teams,
+    })
+  }
+
+  setTimeout(() => {
+    deleteRoomData(roomId).catch((error) => console.error(error))
+  }, POST_AUCTION_SUMMARY_MS)
 }
 
 const getState = (roomId) => {
@@ -225,8 +256,7 @@ const advanceToNextPlayer = async (io, roomId) => {
     if (!room || room.status !== 'Live') return
     const playerId = nextAvailablePlayer(room)
     if (!playerId) {
-      io.to(roomId).emit('auctionEnded', { deleted: true, message: 'Auction completed and room data was deleted.' })
-      await deleteRoomData(roomId)
+      await finishAuctionWithSummary(io, roomId, 'Auction completed. Showing final squads for 2 minutes.')
       return
     }
     state.currentPlayerId = playerId.toString()
@@ -744,12 +774,7 @@ export function registerAuctionSocket(io) {
 
     socket.on('auctionEnded', async ({ roomId }) => {
       if (!(await requireHost(socket, roomId))) return
-      const state = getState(roomId)
-      clearTimer(state)
-      clearRetentionTimer(state)
-      clearRtmTimer(state)
-      io.to(roomId).emit('auctionEnded', { deleted: true, message: 'Auction ended and room data was deleted.' })
-      await deleteRoomData(roomId)
+      await finishAuctionWithSummary(io, roomId, 'Host ended the auction. Showing final squads for 2 minutes.')
     })
 
     socket.on('kickParticipant', async ({ roomId, participantId }) => {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { io } from 'socket.io-client'
 import {
   BadgeIndianRupee,
@@ -190,7 +190,7 @@ function Home({ identity, setIdentity, setActiveRoom }) {
           <div className="max-w-3xl">
             <div className="mb-5 inline-flex items-center gap-2 rounded-full bg-black/30 px-3 py-1 text-sm text-amber-100"><Sparkles size={16} /> No login. Live bidding.</div>
             <h2 className="max-w-2xl text-3xl font-black leading-tight text-white sm:text-4xl md:text-6xl">Run a fast, host-controlled cricket auction night.</h2>
-            <p className="mt-4 max-w-2xl text-base text-slate-50/85 md:text-lg">Create a room, share the code, auction players, then delete the entire room from MongoDB when the auction ends.</p>
+            <p className="mt-4 max-w-2xl text-base text-slate-50/85 md:text-lg">Create a room, share the code, auction players.</p>
             <div className="mt-7">
               <div className="flex rounded-md border border-white/15 bg-black/25 p-1">
                 <input value={joinCode} onChange={(e) => setJoinCode(e.target.value.toUpperCase())} placeholder="Room code" className="min-w-0 flex-1 bg-transparent px-3 outline-none" />
@@ -281,9 +281,21 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
   const [rtmPrice, setRtmPrice] = useState('')
   const [openTeamId, setOpenTeamId] = useState('')
   const [showUpcoming, setShowUpcoming] = useState(false)
+  const [finalSummary, setFinalSummary] = useState(null)
   const [cachedUpcoming] = useState(() => loadCachedUpcoming(activeRoom.roomId))
   const socketRef = useRef(null)
   const chatRef = useRef(null)
+  const finalRedirectRef = useRef(null)
+  const appendSystemMessage = useCallback((text) => {
+    if (!text) return
+    setSnapshot((prev) => prev ? {
+      ...prev,
+      messages: [
+        ...(prev.messages || []),
+        { name: 'Auction Desk', message: text, system: true, createdAt: new Date().toISOString() },
+      ],
+    } : prev)
+  }, [])
 
   useEffect(() => {
     api(`/rooms/${activeRoom.roomId}`)
@@ -311,7 +323,7 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
           const owned = data.teams.find((item) => item.ownerId === identity.id)
           setSelectedTeam(owned?.id || owned?._id || '')
         })
-        .catch((err) => setToast(err.message))
+        .catch((err) => appendSystemMessage(err.message))
     }
     const syncVisibleRoom = () => {
       if (document.visibilityState === 'visible') syncRoom()
@@ -330,28 +342,31 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
     })
     socket.on('retentionTick', ({ timeLeft }) => setSnapshot((prev) => prev ? { ...prev, auction: { ...prev.auction, retentionTimeLeft: timeLeft } } : prev))
     socket.on('sendMessage', (msg) => setSnapshot((prev) => prev ? { ...prev, messages: [...(prev.messages || []), msg] } : prev))
-    socket.on('socketError', (err) => setToast(err.message))
-    socket.on('rtmStarted', ({ playerName, previousTeamName }) => setToast(`${previousTeamName} can use RTM for ${playerName}`))
-    socket.on('rtmSkipped', ({ playerName, previousTeamName, reason }) => setToast(`RTM skipped for ${playerName}${previousTeamName ? ` (${previousTeamName})` : ''}: ${reason}`))
-    socket.on('rtmPriceRequested', ({ winningTeamName }) => setToast(`${winningTeamName} must enter the new RTM price`))
-    socket.on('rtmMatchRequested', ({ previousTeamName, finalPrice }) => setToast(`${previousTeamName} can match ${money(finalPrice)}`))
+    socket.on('socketError', (err) => appendSystemMessage(err.message))
+    socket.on('rtmStarted', ({ playerName, previousTeamName }) => appendSystemMessage(`${previousTeamName} can use RTM for ${playerName}`))
+    socket.on('rtmSkipped', ({ playerName, previousTeamName, reason }) => appendSystemMessage(`RTM skipped for ${playerName}${previousTeamName ? ` (${previousTeamName})` : ''}: ${reason}`))
+    socket.on('rtmPriceRequested', ({ winningTeamName }) => appendSystemMessage(`${winningTeamName} must enter the new RTM price`))
+    socket.on('rtmMatchRequested', ({ previousTeamName, finalPrice }) => appendSystemMessage(`${previousTeamName} can match ${money(finalPrice)}`))
     socket.on('rtmTick', ({ timeLeft }) => setSnapshot((prev) => prev?.auction?.rtm ? { ...prev, auction: { ...prev.auction, rtm: { ...prev.auction.rtm, timeLeft } } } : prev))
-    socket.on('rtmTimedOut', () => setToast('RTM timed out and was denied.'))
+    socket.on('rtmTimedOut', () => appendSystemMessage('RTM timed out.'))
     socket.on('auctionEnded', (event) => {
-      setToast(event?.message || 'Auction ended and room data was deleted.')
-      setTimeout(() => setActiveRoom(null), 1600)
+      appendSystemMessage(event?.message || 'Auction ended and room data was deleted.')
+      setFinalSummary({ room: event?.room, teams: event?.teams || [], message: event?.message })
+      if (finalRedirectRef.current) clearTimeout(finalRedirectRef.current)
+      finalRedirectRef.current = setTimeout(() => setActiveRoom(null), (event?.showSummarySeconds || 120) * 1000)
     })
     socket.on('kickedFromRoom', (event) => {
-      setToast(event?.message || 'Host removed you from the room.')
+      appendSystemMessage(event?.message || 'Host removed you from the room.')
       setTimeout(() => setActiveRoom(null), 1000)
     })
     return () => {
       document.removeEventListener('visibilitychange', syncVisibleRoom)
       socket.off('connect', syncRoom)
+      if (finalRedirectRef.current) clearTimeout(finalRedirectRef.current)
       socket.emit('leaveRoom', activeRoom)
       socket.disconnect()
     }
-  }, [activeRoom, identity, setActiveRoom])
+  }, [activeRoom, appendSystemMessage, identity, setActiveRoom])
 
   useEffect(() => {
     chatRef.current?.scrollTo({ top: chatRef.current.scrollHeight, behavior: 'smooth' })
@@ -368,17 +383,17 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
     const msUntilExpiry = new Date(snapshot.room.expiresAt).getTime() - Date.now()
     if (msUntilExpiry <= 0) {
       const timeout = setTimeout(() => {
-        setToast('Room expired after 5 hours and was deleted.')
+        appendSystemMessage('Room expired after 5 hours and was deleted.')
         setActiveRoom(null)
       }, 0)
       return () => clearTimeout(timeout)
     }
     const timeout = setTimeout(() => {
-      setToast('Room expired after 5 hours and was deleted.')
+      appendSystemMessage('Room expired after 5 hours and was deleted.')
       setActiveRoom(null)
     }, msUntilExpiry)
     return () => clearTimeout(timeout)
-  }, [snapshot?.room?.expiresAt, setActiveRoom])
+  }, [appendSystemMessage, snapshot?.room?.expiresAt, setActiveRoom])
 
   const room = snapshot?.room
   const teams = snapshot?.teams || []
@@ -434,13 +449,24 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
     const link = `${window.location.origin}${roomPath(activeRoom.roomId)}`
     try {
       await navigator.clipboard.writeText(link)
-      setToast('Room share link copied.')
+      appendSystemMessage('Room share link copied.')
     } catch {
-      setToast(link)
+      appendSystemMessage(link)
     }
   }
 
   if (!snapshot || !room) return <div className="glow-bg grid min-h-screen place-items-center text-white">{toast || 'Loading auction room...'}</div>
+
+  if (finalSummary || room.status === 'Completed') {
+    return (
+      <FinalSquads
+        room={finalSummary?.room || room}
+        teams={finalSummary?.teams?.length ? finalSummary.teams : teams}
+        message={finalSummary?.message || 'Auction ended. Showing final squads for 2 minutes.'}
+        onHome={() => setActiveRoom(null)}
+      />
+    )
+  }
 
   if (room.status === 'Waiting') {
     const participantCount = auction.participantCount || participants.length || 1
@@ -457,8 +483,6 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
             <button onClick={() => setActiveRoom(null)} className="rounded-md border border-white/10 px-3 py-2">Leave Lobby</button>
           </div>
         </header>
-
-        {toast && <button onClick={() => setToast('')} className="fixed right-4 top-4 z-20 max-w-sm rounded-lg bg-amber-300 px-4 py-3 text-left font-bold text-slate-950 shadow-xl">{toast}</button>}
 
         <section className="grid gap-4 lg:grid-cols-[1fr_0.55fr]">
           <div className="glass rounded-lg p-4 sm:p-5">
@@ -543,8 +567,6 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
           </div>
         </header>
 
-        {toast && <button onClick={() => setToast('')} className="fixed right-4 top-4 z-20 max-w-sm rounded-lg bg-amber-300 px-4 py-3 text-left font-bold text-slate-950 shadow-xl">{toast}</button>}
-
         <section className="grid gap-4 lg:grid-cols-[1fr_0.45fr]">
           <div className="glass rounded-lg p-4 sm:p-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -624,8 +646,6 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
           <button onClick={() => setActiveRoom(null)} className="rounded-md border border-white/10 px-3 py-2">Lobby</button>
         </div>
       </header>
-
-      {toast && <button onClick={() => setToast('')} className="fixed right-4 top-4 z-20 max-w-sm rounded-lg bg-amber-300 px-4 py-3 text-left font-bold text-slate-950 shadow-xl">{toast}</button>}
 
       <section className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-5">
         <Stat label="Sold" value={`${auction.soldCount || 0}`} icon={Trophy} />
@@ -736,7 +756,7 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
                 <button title="Pause" onClick={() => emit('auctionPaused')} className="rounded-md bg-white/10 px-3 py-3"><Pause className="mx-auto" /></button>
                 <button title="Resume" onClick={() => emit('auctionResumed')} className="rounded-md bg-white/10 px-3 py-3"><Play className="mx-auto" /></button>
                 <button title="Skip player" onClick={() => emit('skipPlayer')} className="rounded-md bg-white/10 px-3 py-3"><SkipForward className="mx-auto" /></button>
-                <button onClick={() => emit('auctionEnded')} className="rounded-md bg-white/10 px-3 py-3">End + Delete</button>
+                <button onClick={() => emit('auctionEnded')} className="rounded-md bg-white/10 px-3 py-3">End Auction</button>
               </div>
             </div>
           )}
@@ -867,6 +887,57 @@ function Panel({ title, rows }) {
         ))}
       </div>
     </div>
+  )
+}
+
+function FinalSquads({ room, teams, message, onHome }) {
+  return (
+    <main className="glow-bg min-h-screen p-3 text-slate-50 md:p-5">
+      <header className="glass mb-4 flex flex-col gap-3 rounded-lg p-4 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <p className="text-xs uppercase tracking-[0.24em] text-amber-200">Final Squads - Code {room?.roomId}</p>
+          <h1 className="text-2xl font-black">{room?.roomName || 'Auction Complete'}</h1>
+          <p className="mt-1 text-sm text-slate-100/65">{message}</p>
+        </div>
+        <button onClick={onHome} className="rounded-md bg-amber-300 px-4 py-3 font-black text-slate-950">Home</button>
+      </header>
+
+      <section className="grid gap-3 lg:grid-cols-2 xl:grid-cols-3">
+        {teams.map((team) => (
+          <div key={team.id || team._id || team.teamName} className="glass rounded-lg p-4" style={{ borderColor: team.color || undefined }}>
+            <div className="mb-3 flex items-start justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="size-3 rounded-full" style={{ backgroundColor: team.color || '#fcd34d' }} />
+                  <h2 className="font-black">{team.teamName}</h2>
+                </div>
+                <p className="mt-1 text-xs text-slate-100/60">
+                  {(team.squad || []).length}/{team.maxPlayers || 25} players - Overseas {team.overseasCount || 0}/{team.maxOverseas || 8}
+                </p>
+              </div>
+              <span className="rounded bg-amber-300 px-2 py-1 text-sm font-bold text-slate-950">{money(team.purse)}</span>
+            </div>
+
+            {(team.squad || []).length === 0 ? (
+              <p className="rounded-md bg-white/[0.05] p-3 text-sm text-slate-100/60">No players in squad.</p>
+            ) : (
+              <div className="grid max-h-96 gap-2 overflow-y-auto pr-1">
+                {(team.squad || []).map((player, index) => (
+                  <div key={`${team.teamName}-${player.playerId || player.name}-${index}`} className="grid grid-cols-[auto_1fr_auto] items-center gap-3 rounded-md bg-white/[0.05] p-2 text-sm">
+                    <span className="grid size-7 place-items-center rounded bg-white/10 text-xs font-black text-amber-200">{index + 1}</span>
+                    <div className="min-w-0">
+                      <p className="truncate font-bold">{player.name}</p>
+                      <p className="truncate text-xs text-slate-100/55">{player.role} - {player.country}{player.isForeign ? ' - Overseas' : ''}</p>
+                    </div>
+                    <span className="text-right text-xs font-bold text-amber-200">{money(player.soldPrice)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        ))}
+      </section>
+    </main>
   )
 }
 
