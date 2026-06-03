@@ -11,6 +11,9 @@ const RETENTION_SECONDS = 180
 const RTM_SECONDS = 30
 const RTM_CHECK_DELAY_MS = 500
 const RETENTION_COSTS = [1800, 1400, 1100, 1800, 1400]
+const MIN_PLAYERS = 18
+const MAX_PLAYERS = 25
+const MAX_OVERSEAS = 8
 
 const getBidIncrement = (amount = 0) => {
   if (amount < 200) return 10
@@ -28,22 +31,45 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 const publicUser = (socket) => ({ id: socket.data.clientId, name: socket.data.name })
 
-const serializeTeam = (team, retainedCount = 0) => ({
-  id: team._id.toString(),
-  roomId: team.roomId,
-  teamId: team.teamId,
-  teamName: team.teamName,
-  color: team.color,
-  ownerId: team.ownerId?.toString(),
-  purse: team.purse,
-  rtmUsed: team.rtmUsed || 0,
-  retainedCount,
-  rtmLeft: Math.max(5 - retainedCount - (team.rtmUsed || 0), 0),
-  totalSlots: team.totalSlots,
-  squad: team.squad || [],
-  playersBought: team.squad?.length || 0,
-  remainingSlots: Math.max((team.totalSlots || 18) - (team.squad?.length || 0), 0),
-})
+const getOverseasCount = (team) => (team.squad || []).filter((player) => player.isForeign).length
+
+const getTeamLimitError = (team, player) => {
+  const squadSize = team.squad?.length || 0
+  if (squadSize >= MAX_PLAYERS) return `Maximum ${MAX_PLAYERS} players allowed`
+  if (player?.isForeign && getOverseasCount(team) >= MAX_OVERSEAS) return `Maximum ${MAX_OVERSEAS} overseas players allowed`
+  return ''
+}
+
+const serializeTeam = (team, retainedCount = 0) => {
+  const playersBought = team.squad?.length || 0
+  const overseasCount = getOverseasCount(team)
+  return {
+    id: team._id.toString(),
+    roomId: team.roomId,
+    teamId: team.teamId,
+    teamName: team.teamName,
+    color: team.color,
+    ownerId: team.ownerId?.toString(),
+    purse: team.purse,
+    rtmUsed: team.rtmUsed || 0,
+    retainedCount,
+    rtmLeft: Math.max(5 - retainedCount - (team.rtmUsed || 0), 0),
+    minPlayers: MIN_PLAYERS,
+    maxPlayers: MAX_PLAYERS,
+    maxOverseas: MAX_OVERSEAS,
+    overseasCount,
+    overseasLeft: Math.max(MAX_OVERSEAS - overseasCount, 0),
+    totalSlots: MAX_PLAYERS,
+    squad: team.squad || [],
+    playersBought,
+    remainingSlots: Math.max(MAX_PLAYERS - playersBought, 0),
+  }
+}
+
+const sendSystemMessage = async (io, roomId, message) => {
+  const saved = await Message.create({ roomId, name: 'Auction Desk', message, system: true })
+  io.to(roomId).emit('sendMessage', saved)
+}
 
 export const buildSnapshot = async (roomId) => {
   const room = await Room.findOne({ roomId }).populate('playerOrder').lean()
@@ -65,6 +91,11 @@ export const buildSnapshot = async (roomId) => {
         const id = player._id.toString()
         return !room.soldPlayerIds.map(String).includes(id) && !room.unsoldPlayerIds.map(String).includes(id)
       })
+  const usedPlayerIds = new Set([...room.soldPlayerIds.map(String), ...room.unsoldPlayerIds.map(String)])
+  if (currentPlayer?._id) usedPlayerIds.add(currentPlayer._id.toString())
+  const upcomingPlayers = room.playerOrder.filter((player) => !usedPlayerIds.has(player._id.toString()))
+  const soldCount = purchases.filter((item) => item.status === 'Sold' || item.status === 'Retained').length
+  const unsoldCount = purchases.filter((item) => item.status === 'Unsold').length
 
   return {
     room: {
@@ -88,7 +119,14 @@ export const buildSnapshot = async (roomId) => {
       retentionCosts: RETENTION_COSTS,
       minNextBid: state.leadingTeamId ? getMinNextBid(state.currentBid, currentPlayer) : currentPlayer?.basePrice || 0,
       rtm: state.rtm,
+      soldCount,
+      unsoldCount,
+      remainingCount: upcomingPlayers.length + (currentPlayer ? 1 : 0),
+      minPlayers: MIN_PLAYERS,
+      maxPlayers: MAX_PLAYERS,
+      maxOverseas: MAX_OVERSEAS,
     },
+    upcomingPlayers,
     purchases,
     recentBuys: purchases.filter((item) => item.status === 'Sold').slice(0, 5),
     highestBuys: purchases
@@ -267,12 +305,15 @@ const scheduleNextPlayer = async (io, roomId) => {
 }
 
 const sellPlayerToTeam = async (io, roomId, room, player, team, soldPrice, status = 'Sold') => {
+  const limitError = getTeamLimitError(team, player)
+  if (limitError) throw new Error(limitError)
   team.purse -= soldPrice
   team.squad.push({
     playerId: player._id,
     name: player.name,
     role: player.role,
     country: player.country,
+    isForeign: Boolean(player.isForeign),
     soldPrice,
   })
   await team.save()
@@ -281,6 +322,7 @@ const sellPlayerToTeam = async (io, roomId, room, player, team, soldPrice, statu
   await room.save()
   io.to(roomId).emit('playerSold', { player, team: serializeTeam(team), soldPrice, rtm: status === 'Sold' && player.previousTeam === team.teamName })
   io.to(roomId).emit('teamUpdated', serializeTeam(team))
+  await sendSystemMessage(io, roomId, `${player.name} ${status === 'Retained' ? 'retained by' : 'sold to'} ${team.teamName} for ${soldPrice ? `Rs ${Number(soldPrice / 100).toLocaleString('en-IN', { maximumFractionDigits: 2 })} Cr` : '0'}`)
 }
 
 const getRetainedCount = async (roomId, teamId) => Purchase.countDocuments({ roomId, teamId, status: 'Retained' })
@@ -312,6 +354,11 @@ const maybeStartRtm = async (io, roomId, room, player, winningTeam, soldPrice) =
   }
   if (previousTeam.purse <= soldPrice) {
     emitRtmSkipped(io, roomId, player, 'previous team has insufficient purse')
+    return false
+  }
+  const limitError = getTeamLimitError(previousTeam, player)
+  if (limitError) {
+    emitRtmSkipped(io, roomId, player, limitError)
     return false
   }
 
@@ -401,6 +448,7 @@ const finishPlayer = async (io, roomId, forcedStatus) => {
     await Purchase.create({ roomId, playerId: player._id, soldPrice: 0, status: 'Unsold' })
     await room.save()
     io.to(roomId).emit('playerUnsold', { player })
+    await sendSystemMessage(io, roomId, `${player.name} went unsold`)
   } else {
     const team = await Team.findById(state.leadingTeamId)
     if (team) {
@@ -481,7 +529,13 @@ export function registerAuctionSocket(io) {
       const team = await Team.findOne({ _id: teamId, roomId })
       if (!team) return socket.emit('socketError', { message: 'Team not found' })
       if (room.status !== 'Waiting') {
-        if (team.ownerId !== socket.data.clientId) return socket.emit('socketError', { message: 'You cannot change teams after the auction starts' })
+        const ownedTeam = await Team.findOne({ roomId, ownerId: socket.data.clientId })
+        if (ownedTeam && ownedTeam._id.toString() !== team._id.toString()) return socket.emit('socketError', { message: 'You cannot change teams after the auction starts' })
+        if (!ownedTeam && team.ownerId) return socket.emit('socketError', { message: 'That team is already taken' })
+        if (!ownedTeam) {
+          team.ownerId = socket.data.clientId
+          await team.save()
+        }
         const state = getState(roomId)
         const participant = state.participants.get(socket.id)
         if (participant) state.participants.set(socket.id, { ...participant, mode: 'participant', teamId: team._id.toString(), teamName: team.teamName })
@@ -548,6 +602,8 @@ export function registerAuctionSocket(io) {
       const player = await Player.findById(playerId)
       if (!player || player.previousTeam !== team.teamName) return socket.emit('socketError', { message: 'This player is not eligible for your team retention' })
       if (room.soldPlayerIds.map(String).includes(player._id.toString())) return socket.emit('socketError', { message: 'Player is already retained or sold' })
+      const limitError = getTeamLimitError(team, player)
+      if (limitError) return socket.emit('socketError', { message: limitError })
 
       const retainCost = RETENTION_COSTS[retainedCount]
       if (team.purse < retainCost) return socket.emit('socketError', { message: 'Insufficient purse for retention' })
@@ -558,6 +614,7 @@ export function registerAuctionSocket(io) {
         name: player.name,
         role: player.role,
         country: player.country,
+        isForeign: Boolean(player.isForeign),
         soldPrice: retainCost,
       })
       room.soldPlayerIds.addToSet(player._id)
@@ -566,6 +623,7 @@ export function registerAuctionSocket(io) {
       await Purchase.create({ roomId, playerId: player._id, teamId: team._id, soldPrice: retainCost, status: 'Retained' })
       io.to(roomId).emit('playerSold', { player, team: serializeTeam(team), soldPrice: retainCost, retained: true })
       io.to(roomId).emit('teamUpdated', serializeTeam(team))
+      await sendSystemMessage(io, roomId, `${player.name} retained by ${team.teamName} for Rs ${Number(retainCost / 100).toLocaleString('en-IN', { maximumFractionDigits: 2 })} Cr`)
       await emitSnapshot(io, roomId)
     })
 
@@ -645,6 +703,8 @@ export function registerAuctionSocket(io) {
       if (!room || !team || !player || state.paused || state.rtm) return
       if (team.roomId !== roomId || team.ownerId !== socket.data.clientId) return socket.emit('socketError', { message: 'You can bid only for your selected team' })
       if (state.leadingTeamId === team._id.toString()) return socket.emit('socketError', { message: 'You are already leading this player' })
+      const limitError = getTeamLimitError(team, player)
+      if (limitError) return socket.emit('socketError', { message: limitError })
       const nextAmount = Number(amount)
       const minBid = state.leadingTeamId ? getMinNextBid(state.currentBid, player) : player.basePrice
       if (!Number.isFinite(nextAmount) || nextAmount !== minBid || team.purse < nextAmount) return socket.emit('socketError', { message: 'Bid the next increment amount only' })

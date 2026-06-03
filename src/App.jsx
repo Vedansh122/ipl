@@ -7,6 +7,7 @@ import {
   DoorOpen,
   Gavel,
   History,
+  List,
   MessageCircle,
   Pause,
   Play,
@@ -23,6 +24,7 @@ const API_URL = import.meta.env.VITE_API_URL || ''
 const SOCKET_URL = import.meta.env.VITE_SOCKET_URL || API_URL || window.location.origin
 const DEFAULT_TEAM_COUNT = 10
 const DEFAULT_PURSE_AMOUNT = 10000
+const MAX_CACHED_UPCOMING = 80
 
 const makeClientId = () => crypto.randomUUID?.() || `client-${Date.now()}-${Math.random()}`
 const money = (value) => {
@@ -66,6 +68,14 @@ function roomPath(roomId) {
   return `/room/${roomId}`
 }
 
+function loadCachedUpcoming(roomId) {
+  try {
+    return JSON.parse(localStorage.getItem(`auctionUpcoming:${roomId}`) || '[]')
+  } catch {
+    return []
+  }
+}
+
 function api(path, options = {}) {
   return fetch(`${API_URL}/api${path}`, {
     ...options,
@@ -87,12 +97,12 @@ function api(path, options = {}) {
 
 function Stat({ label, value, icon: Icon }) {
   return (
-    <div className="glass rounded-lg p-4">
-      <div className="flex items-center gap-2 text-xs uppercase tracking-[0.2em] text-slate-200/70">
+    <div className="glass rounded-lg p-3">
+      <div className="flex items-center gap-2 text-[11px] uppercase tracking-[0.18em] text-slate-200/70">
         <Icon size={16} />
         {label}
       </div>
-      <div className="mt-2 text-2xl font-semibold text-white">{value}</div>
+      <div className="mt-1 text-xl font-semibold text-white">{value}</div>
     </div>
   )
 }
@@ -270,6 +280,8 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
   const [hostTimerSeconds, setHostTimerSeconds] = useState(15)
   const [rtmPrice, setRtmPrice] = useState('')
   const [openTeamId, setOpenTeamId] = useState('')
+  const [showUpcoming, setShowUpcoming] = useState(false)
+  const [cachedUpcoming] = useState(() => loadCachedUpcoming(activeRoom.roomId))
   const socketRef = useRef(null)
   const chatRef = useRef(null)
 
@@ -319,8 +331,6 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
     socket.on('retentionTick', ({ timeLeft }) => setSnapshot((prev) => prev ? { ...prev, auction: { ...prev.auction, retentionTimeLeft: timeLeft } } : prev))
     socket.on('sendMessage', (msg) => setSnapshot((prev) => prev ? { ...prev, messages: [...(prev.messages || []), msg] } : prev))
     socket.on('socketError', (err) => setToast(err.message))
-    socket.on('playerSold', ({ player, team, soldPrice }) => setToast(`${player.name} sold to ${team.teamName} for ${money(soldPrice)}`))
-    socket.on('playerUnsold', ({ player }) => setToast(`${player.name} went unsold`))
     socket.on('rtmStarted', ({ playerName, previousTeamName }) => setToast(`${previousTeamName} can use RTM for ${playerName}`))
     socket.on('rtmSkipped', ({ playerName, previousTeamName, reason }) => setToast(`RTM skipped for ${playerName}${previousTeamName ? ` (${previousTeamName})` : ''}: ${reason}`))
     socket.on('rtmPriceRequested', ({ winningTeamName }) => setToast(`${winningTeamName} must enter the new RTM price`))
@@ -348,6 +358,12 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
   }, [snapshot?.messages?.length])
 
   useEffect(() => {
+    if (!snapshot?.upcomingPlayers) return
+    const nextUpcoming = snapshot.upcomingPlayers.slice(0, MAX_CACHED_UPCOMING)
+    localStorage.setItem(`auctionUpcoming:${activeRoom.roomId}`, JSON.stringify(nextUpcoming))
+  }, [activeRoom.roomId, snapshot?.upcomingPlayers])
+
+  useEffect(() => {
     if (!snapshot?.room?.expiresAt) return undefined
     const msUntilExpiry = new Date(snapshot.room.expiresAt).getTime() - Date.now()
     if (msUntilExpiry <= 0) {
@@ -367,6 +383,7 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
   const room = snapshot?.room
   const teams = snapshot?.teams || []
   const currentPlayer = snapshot?.currentPlayer
+  const upcomingPlayers = snapshot?.upcomingPlayers?.length ? snapshot.upcomingPlayers : cachedUpcoming
   const auction = snapshot?.auction || {}
   const rtm = auction.rtm
   const purchases = snapshot?.purchases || []
@@ -383,10 +400,12 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
   const userIsRtmPreviousTeam = Boolean(team && rtm?.previousTeamId && (team.id === rtm.previousTeamId || team._id === rtm.previousTeamId))
   const userIsRtmWinningTeam = Boolean(team && rtm?.winningTeamId && (team.id === rtm.winningTeamId || team._id === rtm.winningTeamId))
   const bidAmount = auction.minNextBid || (auction.leadingTeamId ? auction.currentBid + getBidIncrement(auction.currentBid) : currentPlayer?.basePrice)
+  const playerTotal = (auction.soldCount || 0) + (auction.unsoldCount || 0) + (auction.remainingCount || 0)
 
   const emit = (event, payload = {}) => socketRef.current?.emit(event, { roomId: activeRoom.roomId, ...payload })
   const chooseTeam = (teamId) => {
     if (!teamId) {
+      if (room?.status !== 'Waiting') return
       setSelectedTeam('')
       return
     }
@@ -592,13 +611,15 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
         </div>
         <div className="grid gap-2 sm:flex sm:flex-wrap sm:items-center">
           <select value={selectedTeamValue} onChange={(e) => chooseTeam(e.target.value)} className="rounded-md border border-white/10 bg-slate-950 px-3 py-2">
-            <option value="">Spectator</option>
+            <option value="" disabled={Boolean(ownedTeam)}>Spectator</option>
             {teams.map((item) => {
               const isMine = item.ownerId === identity.id
+              const lockedByMyTeam = Boolean(ownedTeam && !isMine)
               const isTaken = item.ownerId && !isMine
-              return <option key={item.id || item._id} value={item.id || item._id} disabled={isTaken}>{item.teamName}{isMine ? ' - Mine' : isTaken ? ' - Taken' : ' - Open'}</option>
+              return <option key={item.id || item._id} value={item.id || item._id} disabled={lockedByMyTeam || isTaken}>{item.teamName}{isMine ? ' - Mine' : isTaken ? ' - Taken' : lockedByMyTeam ? ' - Locked' : ' - Open'}</option>
             })}
           </select>
+          <button onClick={() => setShowUpcoming(true)} className="inline-flex items-center justify-center gap-2 rounded-md border border-white/10 px-3 py-2"><List size={16} /> Upcoming</button>
           <button onClick={copyShareLink} className="inline-flex items-center justify-center gap-2 rounded-md border border-white/10 px-3 py-2"><Copy size={16} /> Share Link</button>
           <button onClick={() => setActiveRoom(null)} className="rounded-md border border-white/10 px-3 py-2">Lobby</button>
         </div>
@@ -606,15 +627,27 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
 
       {toast && <button onClick={() => setToast('')} className="fixed right-4 top-4 z-20 max-w-sm rounded-lg bg-amber-300 px-4 py-3 text-left font-bold text-slate-950 shadow-xl">{toast}</button>}
 
-      <section className="grid gap-3 sm:gap-4 xl:grid-cols-[0.9fr_1.1fr_0.85fr]">
+      <section className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-5">
+        <Stat label="Sold" value={`${auction.soldCount || 0}`} icon={Trophy} />
+        <Stat label="Unsold" value={`${auction.unsoldCount || 0}`} icon={History} />
+        <Stat label="Remaining" value={`${auction.remainingCount || 0}`} icon={Users} />
+        <Stat label="Total" value={`${playerTotal || '-'}`} icon={Gavel} />
+        <div className="glass col-span-2 rounded-lg p-3 sm:col-span-4 xl:col-span-1">
+          <p className="text-xs uppercase tracking-[0.18em] text-slate-200/70">Squad limits</p>
+          <p className="mt-1 text-sm font-bold text-white">Min {auction.minPlayers || 18} / Max {auction.maxPlayers || 25}</p>
+          <p className="text-xs text-amber-200">Overseas max {auction.maxOverseas || 8}</p>
+        </div>
+      </section>
+
+      <section className="grid gap-3 sm:gap-4 xl:grid-cols-[0.85fr_1fr_0.85fr]">
         <div className="glass overflow-hidden rounded-lg">
-          <div className="relative grid min-h-72 place-items-center bg-[radial-gradient(circle_at_center,rgba(245,158,11,0.24)_0,rgba(15,23,42,0.94)_48%,#020617_100%)] sm:min-h-80">
+          <div className="relative grid min-h-64 place-items-center bg-[radial-gradient(circle_at_center,rgba(245,158,11,0.24)_0,rgba(15,23,42,0.94)_48%,#020617_100%)] xl:min-h-72">
             {currentPlayer ? (
-              <div className="px-5 pb-28 pt-8 text-center sm:pb-32">
-                <p className="text-sm uppercase tracking-[0.24em] text-amber-200">Now Auctioning</p>
-                <h2 className="mt-3 text-3xl font-black text-white sm:text-5xl">{currentPlayer.name}</h2>
-                <p className="mt-3 text-lg text-slate-100/80">{currentPlayer.role} - {currentPlayer.country}</p>
-                <div className="mx-auto mt-5 grid max-w-xl grid-cols-2 gap-2 text-left text-xs sm:grid-cols-3">
+              <div className="px-4 pb-24 pt-5 text-center sm:pb-28">
+                <p className="text-xs uppercase tracking-[0.24em] text-amber-200">Now Auctioning</p>
+                <h2 className="mt-2 text-3xl font-black text-white xl:text-4xl">{currentPlayer.name}</h2>
+                <p className="mt-2 text-base text-slate-100/80">{currentPlayer.role} - {currentPlayer.country}</p>
+                <div className="mx-auto mt-4 grid max-w-xl grid-cols-2 gap-2 text-left text-xs sm:grid-cols-3">
                   <div className="rounded-md bg-black/25 p-2"><span className="block text-slate-100/50">Team</span><b>{currentPlayer.iplTeam || currentPlayer.previousTeam || '-'}</b></div>
                   <div className="rounded-md bg-black/25 p-2"><span className="block text-slate-100/50">Overseas</span><b>{currentPlayer.isForeign ? 'Yes' : 'No'}</b></div>
                   <div className="rounded-md bg-black/25 p-2"><span className="block text-slate-100/50">Base price</span><b>{money(currentPlayer.basePrice)}</b></div>
@@ -624,13 +657,13 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
                 </div>
               </div>
             ) : <div className="grid h-full place-items-center text-slate-100/60">Next player loading automatically...</div>}
-            <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black to-transparent p-5">
+            <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black to-transparent p-4">
               <p className="text-sm text-amber-200">{currentPlayer?.role || 'No player'} - {currentPlayer?.country || 'Waiting'}</p>
-              <h2 className="text-2xl font-black sm:text-3xl">{currentPlayer?.name || 'Auction Standby'}</h2>
-              <p className="mt-1 text-lg">{currentPlayer ? `Base ${money(currentPlayer.basePrice)}` : 'Start auction to begin'}</p>
+              <h2 className="text-xl font-black sm:text-2xl">{currentPlayer?.name || 'Auction Standby'}</h2>
+              <p className="mt-1 text-base">{currentPlayer ? `Base ${money(currentPlayer.basePrice)}` : 'Start auction to begin'}</p>
             </div>
           </div>
-          <div className="grid gap-3 p-3 sm:grid-cols-3 sm:p-4">
+          <div className="grid gap-2 p-2 sm:grid-cols-3">
             <Stat label="Timer" value={`${auction.timeLeft || 0}s`} icon={Timer} />
             <Stat label="Bid" value={money(auction.currentBid)} icon={BadgeIndianRupee} />
             <Stat label="Lead" value={leadingTeam?.teamName || 'None'} icon={Crown} />
@@ -638,13 +671,13 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
         </div>
 
         <div className="grid gap-4">
-          <div className="glass rounded-lg p-4 sm:p-5">
+          <div className="glass rounded-lg p-3 sm:p-4">
             <div className="grid grid-cols-[1fr_auto] items-center gap-3">
               <div>
                 <p className="text-sm text-slate-100/65">Current Bid</p>
-                <h2 className="text-2xl font-black text-amber-200 sm:text-5xl">{money(auction.currentBid)}</h2>
+                <h2 className="text-2xl font-black text-amber-200 xl:text-3xl">{money(auction.currentBid)}</h2>
               </div>
-              <div className="grid size-16 place-items-center rounded-full border-4 border-amber-300/70 text-lg font-black sm:size-24 sm:border-8 sm:text-2xl">{auction.timeLeft || 0}</div>
+              <div className="grid size-14 place-items-center rounded-full border-4 border-amber-300/70 text-base font-black xl:size-16">{auction.timeLeft || 0}</div>
             </div>
             <div className="mt-4">
               <button disabled={!canBid || userIsLeading || rtm || !currentPlayer || !bidAmount || team.purse < bidAmount} onClick={() => emit('newBid', { teamId: selectedTeamValue, amount: bidAmount })} className="w-full rounded-md bg-amber-300 px-4 py-4 font-black text-slate-950 disabled:cursor-not-allowed disabled:opacity-40">
@@ -715,9 +748,9 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
         </div>
 
         <aside className="grid gap-4">
-          <div className="glass rounded-lg p-4">
+          <div className="glass rounded-lg p-3 xl:p-4">
             <h3 className="mb-3 flex items-center gap-2 font-bold"><MessageCircle size={18} /> Live Chat</h3>
-            <div ref={chatRef} className="scrollbar-soft h-72 space-y-2 overflow-y-auto pr-2">
+            <div ref={chatRef} className="scrollbar-soft h-56 space-y-2 overflow-y-auto pr-2 xl:h-64">
               {(snapshot.messages || []).map((msg, index) => (
                 <div key={msg._id || index} className={`rounded-md p-2 text-sm ${msg.system ? 'bg-amber-300/10 text-amber-100' : 'bg-white/10'}`}>
                   <b>{msg.name || 'User'}:</b> {msg.message}
@@ -743,8 +776,8 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
                   <span className="size-3 rounded-full" style={{ backgroundColor: item.color || '#fcd34d' }} />
                   <h3 className="font-bold">{item.teamName}</h3>
                 </div>
-                <p className="text-sm text-slate-100/60">{item.playersBought || item.squad?.length || 0} players - {item.remainingSlots ?? 18} slots left</p>
-                <p className="text-xs text-amber-200">RTM left: {item.rtmLeft ?? 5}</p>
+                <p className="text-sm text-slate-100/60">{item.playersBought || item.squad?.length || 0}/{item.maxPlayers || 25} players - {item.remainingSlots ?? 0} slots left</p>
+                <p className="text-xs text-amber-200">Overseas: {item.overseasCount || 0}/{item.maxOverseas || 8} - RTM left: {item.rtmLeft ?? 5}</p>
               </div>
               <span className="rounded bg-amber-300 px-2 py-1 text-sm font-bold text-slate-950">{money(item.purse)}</span>
             </div>
@@ -777,6 +810,38 @@ function AuctionRoom({ activeRoom, identity, setActiveRoom }) {
                         <p className="truncate text-xs text-slate-100/55">{player.role} - {player.country}</p>
                       </div>
                       <span className="text-right font-bold text-amber-200">{money(player.soldPrice)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showUpcoming && (
+        <div className="fixed inset-0 z-30 grid place-items-end bg-black/70 p-3 sm:place-items-center" onClick={() => setShowUpcoming(false)}>
+          <div className="glass max-h-[88svh] w-full max-w-2xl overflow-hidden rounded-lg" onClick={(event) => event.stopPropagation()}>
+            <div className="flex items-start justify-between gap-3 border-b border-white/10 p-4">
+              <div>
+                <p className="text-xs uppercase tracking-[0.2em] text-amber-200">Upcoming Players</p>
+                <h3 className="mt-1 text-xl font-black">{upcomingPlayers.length} remaining in queue</h3>
+              </div>
+              <button onClick={() => setShowUpcoming(false)} className="rounded-md bg-white/10 px-3 py-2 text-sm font-bold">Close</button>
+            </div>
+            <div className="max-h-[68svh] overflow-y-auto p-4">
+              {upcomingPlayers.length === 0 ? (
+                <p className="rounded-md bg-white/[0.05] p-3 text-sm text-slate-100/60">No upcoming players cached yet.</p>
+              ) : (
+                <div className="grid gap-2">
+                  {upcomingPlayers.map((player, index) => (
+                    <div key={`${player._id || player.name}-${index}`} className="grid grid-cols-[auto_1fr_auto] items-center gap-3 rounded-md bg-white/[0.05] p-3 text-sm">
+                      <span className="grid size-8 place-items-center rounded bg-white/10 font-black text-amber-200">{index + 1}</span>
+                      <div className="min-w-0">
+                        <p className="truncate font-bold">{player.name}</p>
+                        <p className="truncate text-xs text-slate-100/55">{player.role} - {player.country} - {player.isForeign ? 'Overseas' : 'Indian'}</p>
+                      </div>
+                      <span className="text-right font-bold text-amber-200">{money(player.basePrice)}</span>
                     </div>
                   ))}
                 </div>

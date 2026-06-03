@@ -14,6 +14,7 @@ const secretCode = customAlphabet('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRS
 const DEFAULT_TEAM_COUNT = 10
 const DEFAULT_PURSE_AMOUNT = 10000
 const DEFAULT_MIN_INCREMENT = 10
+const DEFAULT_MAX_PLAYERS = 25
 
 const serializeRoom = (room) => ({
   id: room._id,
@@ -41,8 +42,12 @@ router.get('/public', async (req, res) => {
 router.post('/', async (req, res) => {
   const { roomName, hostName = 'Host', hostClientId, isPublic = true, timerSeconds = 15, playerSet = 'Demo IPL Mega Set' } = req.body
   if (!hostClientId) return res.status(400).json({ message: 'Host client id is required' })
-  const players = await Player.find().sort({ createdAt: 1 })
+  const players = await Player.find().lean()
   if (players.length === 0) return res.status(400).json({ message: 'No players seeded' })
+  const orderedPlayers = players
+    .map((player) => ({ player, tieBreaker: Math.random() }))
+    .sort((a, b) => (b.player.basePrice || 0) - (a.player.basePrice || 0) || a.tieBreaker - b.tieBreaker)
+    .map(({ player }) => player)
 
   const roomId = roomCode()
   const hostKey = secretCode()
@@ -53,7 +58,7 @@ router.post('/', async (req, res) => {
     hostClientId,
     hostKey,
     isPublic,
-    playerOrder: players.map((player) => player._id),
+    playerOrder: orderedPlayers.map((player) => player._id),
     settings: {
       teamCount: DEFAULT_TEAM_COUNT,
       purseAmount: DEFAULT_PURSE_AMOUNT,
@@ -71,6 +76,7 @@ router.post('/', async (req, res) => {
       teamName: team.name,
       color: team.color,
       purse: DEFAULT_PURSE_AMOUNT,
+      totalSlots: DEFAULT_MAX_PLAYERS,
     })),
   )
 
