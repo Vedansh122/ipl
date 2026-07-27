@@ -5,7 +5,6 @@ import {
   Copy,
   Crown,
   DoorOpen,
-  Gavel,
   History,
   List,
   MessageCircle,
@@ -170,9 +169,18 @@ function Home({ identity, setIdentity, setActiveRoom }) {
     <main className="glow-bg min-h-screen px-4 py-5 text-slate-50 md:px-8">
       <nav className="mx-auto flex max-w-7xl flex-col items-stretch gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex items-center gap-3">
-          <div className="grid size-11 place-items-center rounded-lg bg-amber-300 text-slate-950"><Gavel /></div>
+          <div className="grid size-11 place-items-center rounded-lg bg-amber-300 text-slate-950">
+            <svg viewBox="0 0 64 64" className="size-7" aria-hidden="true">
+              <circle cx="32" cy="32" r="24" fill="#0f172a" />
+              <circle cx="32" cy="32" r="16" fill="#fbbf24" />
+              <path d="M24 24l16 16M24 40l16-16" stroke="#0f172a" strokeWidth="3" strokeLinecap="round" />
+              <path d="M18 14h8M38 14h8M18 50h8M38 50h8" stroke="#f8fafc" strokeWidth="3" strokeLinecap="round" />
+              <path d="M14 24l8 8-8 8" stroke="#f8fafc" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+              <path d="M50 24l-8 8 8 8" stroke="#f8fafc" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </div>
           <div>
-            <p className="text-sm uppercase tracking-[0.28em] text-amber-200">Live IPL Auction</p>
+            <p className="text-sm uppercase tracking-[0.28em] text-amber-200">Cricket Auction</p>
             <h1 className="text-xl font-bold">Auction Arena</h1>
           </div>
         </div>
